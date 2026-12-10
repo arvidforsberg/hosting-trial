@@ -1,160 +1,334 @@
-"""A throwaway trial for hosting a page with a sign-in of its own.
+"""The page's host: holds what the pipeline publishes, for people who are somewhere else.
 
-It answers one question before anything real is built: on this host, and from the computer
-the page will be shown on, does a session last while the page keeps asking for data? It
-holds nothing. Signing in is one click, sets a cookie that lasts 30 days, and the page then
-asks the server for a few bytes every four seconds and counts what comes back.
+It knows nothing of the pipeline. The pipeline's machine sends it the page as files, with a
+key, and whoever signs in with the passphrase gets those files. Everything is held in
+memory, so after a restart it holds nothing until the pipeline has sent it all again, which
+the pipeline does by itself.
 
-Settings, from the environment: PORT, which the host gives; TRIAL_SECRET, the key the
-sessions are signed with, so that a restart of the server signs nobody out. Without it the
-server makes a key at each start, and says so.
+Settings, from the environment:
+  PORT               where to listen, which the hosting service gives
+  PAGE_PASSPHRASE    what a person types to sign in, at least 12 characters
+  PAGE_PUBLISH_KEY   what the pipeline's machine sends with each file, at least 32 characters
+
+It uses the standard library only, so it runs wherever Python does: python server.py
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import json
 import os
-import secrets
+import re
+import sys
+import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote
 
-COOKIE = "trial_session"
+PASSPHRASE, KEY = "PAGE_PASSPHRASE", "PAGE_PUBLISH_KEY"
+MIN_PASSPHRASE, MIN_KEY = 12, 32
+COOKIE = "page_session"
+# How long a sign-in lasts in one browser.
 DAYS = 30
-STARTED = int(time.time())
-KEPT = bool(os.environ.get("TRIAL_SECRET"))
-SECRET = (os.environ.get("TRIAL_SECRET") or secrets.token_hex(32)).encode()
-BEATS = 0
+# Wrong passphrases from anyone, before everyone waits: a guesser gets this many a minute.
+TRIES, TRIES_SECONDS = 5, 60
+# One file, and all of them together: what fits in the memory of a small machine.
+MAX_FILE, MAX_HELD = 32 * 1024 * 1024, 128 * 1024 * 1024
+PUBLISH = "/_publish"
+INDEX, STATE, BEAT, EVIDENCE = "index.html", "state.json", "beat.json", "evidence"
+TEXT = {".html": "text/html; charset=utf-8", ".json": "application/json; charset=utf-8"}
+IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+CLIP = {".mp4": "video/mp4"}
+BYTE_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})")
+# The page loads nothing from anywhere else, and asks only this server.
+CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
-HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "no-store",
-}
-
-STYLE = "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;color:#1c1c1c}button{font:inherit;padding:.5rem 1rem}td{padding:.15rem 1rem .15rem 0}.bad{color:#a40000}.good{color:#0a6b2d}li{font-size:14px}</style>"
-
-SIGN_IN = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hosting trial</title>{STYLE}
-<h1>Hosting trial</h1>
-<p>A throwaway page with nothing behind it. Signing in sets a cookie that lasts {DAYS} days.</p>
-<form method="post" action="/sign-in"><button>Sign in</button></form>"""
-
-PAGE = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hosting trial</title>{STYLE}
-<h1>Hosting trial</h1>
-<p id="verdict">Asking the server every four seconds…</p>
-<table>
-<tr><td>Signed in for</td><td id="for"></td></tr>
-<tr><td>Checks answered</td><td id="ok">0</td></tr>
-<tr><td>Checks failed</td><td id="failed">0</td></tr>
-<tr><td>Longest wait between answers</td><td id="gap"></td></tr>
-<tr><td>Server restarts seen</td><td id="restarts">0</td></tr>
-<tr><td>The server's key</td><td id="key"></td></tr>
-</table>
-<p>What happened, kept in this browser:</p><ul id="log"></ul>
-<form method="post" action="/sign-out"><button>Sign out</button></form>
-<script>
-"use strict";
-const EVERY = 4000;
-const kept = JSON.parse(localStorage.getItem("trial") || "null") || {{ since: Date.now(), ok: 0, failed: 0, gap: 0, restarts: 0, started: 0, last: 0, log: [] }};
-function say(text) {{ kept.log.push(new Date().toLocaleTimeString() + " " + text); kept.log = kept.log.slice(-30); }}
-function time(ms) {{ const s = Math.floor(ms / 1000); return Math.floor(s / 3600) + "h " + String(Math.floor(s / 60) % 60).padStart(2, "0") + "m " + String(s % 60).padStart(2, "0") + "s"; }}
-function show(key) {{
-  document.getElementById("for").textContent = time(Date.now() - kept.since);
-  document.getElementById("ok").textContent = kept.ok;
-  document.getElementById("failed").textContent = kept.failed;
-  document.getElementById("gap").textContent = (kept.gap / 1000).toFixed(1) + " s";
-  document.getElementById("restarts").textContent = kept.restarts;
-  if (key !== undefined) document.getElementById("key").textContent = key ? "kept in a setting, so a restart signs nobody out" : "made at start, so a restart signs everyone out";
-  const verdict = document.getElementById("verdict");
-  verdict.textContent = kept.failed ? "Some checks failed. See below." : "Every check so far was answered.";
-  verdict.className = kept.failed ? "bad" : "good";
-  document.getElementById("log").replaceChildren(...kept.log.slice().reverse().map(line => Object.assign(document.createElement("li"), {{ textContent: line }})));
-  localStorage.setItem("trial", JSON.stringify(kept));
+SHELL = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+{head}<title>Agent pipeline</title>
+<style>
+:root {{ --bg: #f7f7f8; --panel: #ffffff; --line: #c9c9d1; --text: #1c1c21; --muted: #5a5a64; --accent: #4f5bd5; --on-accent: #ffffff; --bad: #b02f28; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --bg: #111114; --panel: #18181c; --line: #4a4a55; --text: #e8e8ec; --muted: #b0b0bb; --accent: #8f98ff; --on-accent: #111114; --bad: #f07a71; }}
 }}
-async function check() {{
-  let key;
-  try {{
-    const answer = await fetch("/beat", {{ cache: "no-store", redirect: "manual" }});
-    if (answer.status === 401) {{ kept.failed += 1; say("the server no longer knows this session (401)"); }}
-    else if (!answer.ok) {{ kept.failed += 1; say("the server answered " + (answer.status || answer.type)); }}
-    else {{
-      const beat = await answer.json();
-      key = beat.kept;
-      if (kept.started && beat.started !== kept.started) {{ kept.restarts += 1; say("the server had restarted"); }}
-      kept.started = beat.started;
-      if (kept.last) kept.gap = Math.max(kept.gap, Date.now() - kept.last);
-      kept.last = Date.now();
-      kept.ok += 1;
-    }}
-  }} catch (error) {{ kept.failed += 1; say("no answer: " + error.message); }}
-  show(key);
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: var(--bg); color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
 }}
-if (!kept.log.length) say("signed in");
-show();
-check();
-setInterval(check, EVERY);
-</script>"""
+main {{ width: 100%; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }}
+h1 {{ font-size: 16px; margin: 0 0 16px; }}
+p {{ margin: 0 0 12px; color: var(--muted); }}
+p.bad {{ color: var(--bad); }}
+label {{ display: block; margin-bottom: 6px; font-weight: 600; }}
+input, button {{ font: inherit; width: 100%; padding: 9px 10px; border-radius: 6px; }}
+input {{ border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-bottom: 14px; }}
+button {{ border: 0; background: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }}
+:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+</style>
+</head>
+<body>
+<main>
+<h1>Agent pipeline</h1>
+{body}
+</main>
+</body>
+</html>
+"""
+FORM = """{said}<form method="post" action="/sign-in">
+<label for="passphrase">Passphrase</label>
+<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus>
+<button>Sign in</button>
+</form>"""
+WRONG = '<p class="bad" role="alert">That passphrase isn\'t right.</p>\n'
+WAIT = '<p class="bad" role="alert">Too many wrong tries. Wait a minute, then try again.</p>\n'
+# Looked at again every few seconds, so the page shows up by itself.
+EMPTY = "<p>Nothing is published here yet. The page shows up by itself once the pipeline's machine is awake and publishing.</p>"
+AGAIN = '<meta http-equiv="refresh" content="5">\n'
 
 
-def signed(issued: int) -> str:
-    return f"{issued}.{hmac.new(SECRET, str(issued).encode(), hashlib.sha256).hexdigest()}"
+def place(path: str) -> str | None:
+    """The name a file of the page is held under, from its address: the app, its two files of
+    data, or a screenshot or clip under evidence/. None for anything else, so nothing but the
+    page can be put here or asked for."""
+    parts = [unquote(part) for part in path.strip("/").split("/")]
+    if parts in ([INDEX], [STATE], [BEAT]):
+        return parts[0]
+    if len(parts) != 4 or parts[0] != EVIDENCE or any(not part or part.startswith(".") or "/" in part or "\\" in part for part in parts):
+        return None
+    return "/".join(parts) if os.path.splitext(parts[3])[1].lower() in (*IMAGES, *CLIP) else None
 
 
-def signed_in(header: str) -> bool:
-    """Whether the request's cookies hold a session this server signed, not older than DAYS."""
-    for part in header.split(";"):
-        name, _, value = part.strip().partition("=")
-        issued, _, _ = value.partition(".")
-        if name == COOKIE and issued.isdigit() and hmac.compare_digest(value, signed(int(issued))):
-            return time.time() - int(issued) < DAYS * 86400
-    return False
+def byte_range(asked: str, size: int) -> tuple[int, int, int]:
+    """What a Range header gets of a file this long: the status, then the first and last
+    byte to send. Anything but one range of bytes gets the whole file, as if nothing was
+    asked, and a range the file doesn't reach gets 416."""
+    whole, found = (200, 0, size - 1), BYTE_RANGE.fullmatch(asked.strip())
+    if not found or not (found[1] or found[2]):
+        return whole
+    # Only an end means the last so many bytes.
+    first = int(found[1]) if found[1] else max(0, size - int(found[2]))
+    last = min(int(found[2]), size - 1) if found[1] and found[2] else size - 1
+    if first >= size:
+        return 416, 0, -1
+    return (206, first, last) if first <= last else whole
 
 
-class Handler(BaseHTTPRequestHandler):
-    def answer(self, status: int, body: str, kind: str = "text/html; charset=utf-8", more: dict[str, str] | None = None) -> None:
-        sent = body.encode()
-        self.send_response(status)
-        for name, value in {**HEADERS, "Content-Type": kind, "Content-Length": str(len(sent)), **(more or {})}.items():
-            self.send_header(name, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(sent)
+class Held:
+    """One file of the page: its bytes, their hash, and for text a smaller copy to send."""
 
-    def cookie(self, value: str, age: int) -> str:
-        # Secure wherever the host serves it over HTTPS, which it says in this header.
-        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
-        return f"{COOKIE}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{secure}"
+    def __init__(self, body: bytes, text: bool):
+        self.body, self.sha = body, hashlib.sha256(body).hexdigest()
+        packed = gzip.compress(body, 6) if text else body
+        self.packed = packed if len(packed) < len(body) else None
 
-    def do_GET(self) -> None:  # noqa: N802
-        global BEATS
-        known = signed_in(self.headers.get("Cookie", ""))
-        if self.path == "/healthz":
-            return self.answer(200, "ok\n", "text/plain")
-        if self.path == "/beat":
-            if not known:
-                return self.answer(401, json.dumps({"signed_in": False}), "application/json")
-            BEATS += 1
-            return self.answer(200, json.dumps({"now": int(time.time()), "started": STARTED, "beats": BEATS, "kept": KEPT}), "application/json")
-        if self.path == "/":
-            return self.answer(200, PAGE if known else SIGN_IN)
-        self.answer(404, "Not here.\n", "text/plain")
 
-    do_HEAD = do_GET  # noqa: N815
+class Host:
+    """What is held, and who may put it here or read it."""
 
-    def do_POST(self) -> None:  # noqa: N802
-        if self.path == "/sign-in":
-            return self.answer(303, "", more={"Location": "/", "Set-Cookie": self.cookie(signed(int(time.time())), DAYS * 86400)})
-        if self.path == "/sign-out":
-            return self.answer(303, "", more={"Location": "/", "Set-Cookie": self.cookie("", 0)})
-        self.answer(404, "Not here.\n", "text/plain")
+    def __init__(self, passphrase: str, key: str):
+        if len(passphrase) < MIN_PASSPHRASE or len(key) < MIN_KEY:
+            raise ValueError(
+                f"{PASSPHRASE} needs at least {MIN_PASSPHRASE} characters and {KEY} at least {MIN_KEY}. Set both before the host starts."
+            )
+        self.passphrase, self.key = passphrase.encode(), key.encode()
+        # Made from the two settings, so a restart signs nobody out, and changing either signs everyone out.
+        self.signing = hmac.new(self.key, b"session " + self.passphrase, hashlib.sha256).digest()
+        # Told to the pipeline with every answer, which is how it learns that a restart emptied this.
+        self.started = time.time_ns()
+        self.files: dict[str, Held] = {}
+        self.wrong: deque[float] = deque()
+        self.lock = threading.Lock()
 
-    def log_message(self, *arguments) -> None:
-        pass
+    def put(self, name: str, body: bytes) -> bool:
+        """Holds the file, unless that would be more than fits."""
+        with self.lock:
+            others = sum(len(held.body) for other, held in self.files.items() if other != name)
+            if others + len(body) > MAX_HELD:
+                return False
+            self.files[name] = Held(body, os.path.splitext(name)[1] in TEXT)
+            return True
+
+    def drop(self, name: str) -> None:
+        with self.lock:
+            self.files.pop(name, None)
+
+    def get(self, name: str) -> Held | None:
+        with self.lock:
+            return self.files.get(name)
+
+    def holds(self) -> dict:
+        with self.lock:
+            return {"started": self.started, "files": {name: held.sha for name, held in self.files.items()}}
+
+    def sent_by_the_pipeline(self, authorization: str) -> bool:
+        return hmac.compare_digest(authorization.encode(), b"Bearer " + self.key)
+
+    def session(self, issued: int) -> str:
+        return f"{issued}.{hmac.new(self.signing, str(issued).encode(), hashlib.sha256).hexdigest()}"
+
+    def signed_in(self, cookies: str) -> bool:
+        for part in cookies.split(";"):
+            name, _, value = part.strip().partition("=")
+            issued = value.partition(".")[0]
+            if name == COOKIE and issued.isdigit() and hmac.compare_digest(value, self.session(int(issued))):
+                return time.time() - int(issued) < DAYS * 86400
+        return False
+
+    def right(self, passphrase: str) -> bool | None:
+        """Whether that is the passphrase. None when there were too many wrong tries lately, and then it isn't looked at."""
+        with self.lock:
+            while self.wrong and self.wrong[0] < time.monotonic() - TRIES_SECONDS:
+                self.wrong.popleft()
+            if len(self.wrong) >= TRIES:
+                return None
+            if hmac.compare_digest(passphrase.encode(), self.passphrase):
+                return True
+            self.wrong.append(time.monotonic())
+            return False
+
+
+def handler(host: Host) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == PUBLISH:
+                return self.told(host.holds()) if self.from_the_pipeline() else None
+            if not host.signed_in(self.headers.get("Cookie", "")):
+                # Only the front door shows the form. The page's own requests learn that the sign-in is over.
+                return self.page(200, FORM.format(said="")) if path == "/" else self.answer(401, b"", "text/plain")
+            name = INDEX if path == "/" else place(path)
+            held = host.get(name) if name else None
+            if held is None:
+                return self.page(200, EMPTY, AGAIN) if path == "/" else self.answer(404, b"", "text/plain")
+            suffix = os.path.splitext(name)[1].lower()
+            if suffix in CLIP:
+                return self.clip(held.body, CLIP[suffix])
+            if suffix in IMAGES:
+                # A screenshot doesn't change once taken, and the page shows it again at every refresh.
+                return self.answer(200, held.body, IMAGES[suffix], "private, max-age=600")
+            if held.packed is not None and "gzip" in self.headers.get("Accept-Encoding", ""):
+                return self.answer(200, held.packed, TEXT[suffix], more={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+            self.answer(200, held.body, TEXT[suffix], more={"Vary": "Accept-Encoding"})
+
+        do_HEAD = do_GET  # noqa: N815
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/sign-in":
+                return self.answer(404, b"", "text/plain")
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 4096:
+                return self.page(400, FORM.format(said=""))
+            typed = parse_qs(self.rfile.read(length).decode("utf-8", "replace")).get("passphrase", [""])[0]
+            right = host.right(typed)
+            if not right:
+                return self.page(429 if right is None else 401, FORM.format(said=WAIT if right is None else WRONG))
+            # Secure wherever the page is reached over HTTPS, which the hosting service says in this header.
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            cookie = f"{COOKIE}={host.session(int(time.time()))}; Path=/; Max-Age={DAYS * 86400}; HttpOnly; SameSite=Lax{secure}"
+            self.answer(303, b"", "text/plain", more={"Location": "/", "Set-Cookie": cookie})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            name = self.published()
+            if name is None:
+                return
+            length = int(self.headers.get("Content-Length") or -1)
+            if not 0 <= length <= MAX_FILE:
+                # Unread, so the connection ends here.
+                self.close_connection = True
+                return self.answer(413, b"A file here can be 32 MB at most.\n", "text/plain")
+            if not host.put(name, self.rfile.read(length)):
+                return self.answer(413, b"All the page's files together can be 128 MB at most.\n", "text/plain")
+            self.told({"started": host.started})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            name = self.published()
+            if name is not None:
+                host.drop(name)
+                self.told({"started": host.started})
+
+        def from_the_pipeline(self) -> bool:
+            if host.sent_by_the_pipeline(self.headers.get("Authorization", "")):
+                return True
+            self.close_connection = True
+            self.answer(403, b"", "text/plain")
+            return False
+
+        def published(self) -> str | None:
+            """The file a request from the pipeline is about. Otherwise None, and the request is answered."""
+            if not self.from_the_pipeline():
+                return None
+            path = self.path.split("?", 1)[0]
+            name = place(path[len(PUBLISH) :]) if path.startswith(PUBLISH + "/") else None
+            if name is None:
+                self.close_connection = True
+                self.answer(404, b"", "text/plain")
+            return name
+
+        def told(self, what: dict) -> None:
+            self.answer(200, json.dumps(what).encode(), TEXT[".json"])
+
+        def page(self, status: int, body: str, head: str = "") -> None:
+            self.answer(status, SHELL.format(head=head, body=body).encode(), TEXT[".html"])
+
+        def clip(self, body: bytes, kind: str) -> None:
+            # A player asks for a clip in parts, and Safari plays none it can't get that way.
+            status, first, last = byte_range(self.headers.get("Range", ""), len(body))
+            ranges = {"Accept-Ranges": "bytes"}
+            if status != 200:
+                ranges["Content-Range"] = f"bytes {first}-{last}/{len(body)}" if status == 206 else f"bytes */{len(body)}"
+            # No copy is kept, since a clip is asked for in parts, and a part kept as the whole would play as nothing.
+            self.answer(status, body[first : last + 1], kind, more=ranges)
+
+        def answer(self, status: int, body: bytes, kind: str, cache: str = "no-store", more: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            for name, value in {
+                "Content-Type": kind,
+                "Content-Length": str(len(body)),
+                "Cache-Control": cache,
+                **(more or {}),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": CSP,
+            }.items():
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                # A player hangs up as soon as it has the part of a clip it wanted, which is nothing to report.
+                pass
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            # A request every few seconds from the pipeline and from each open page would bury everything else.
+            pass
+
+    return Handler
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve(host: Host, address: str, port: int) -> Server:
+    return Server((address, port), handler(host))
 
 
 if __name__ == "__main__":
-    place = (os.environ.get("TRIAL_HOST", "0.0.0.0"), int(os.environ.get("PORT", "10000")))
-    print(f"Hosting trial on {place[0]}:{place[1]}. Sessions are signed with a key {'kept in TRIAL_SECRET' if KEPT else 'made at this start'}.", flush=True)
-    ThreadingHTTPServer(place, Handler).serve_forever()
+    try:
+        held = Host(os.environ.get(PASSPHRASE, ""), os.environ.get(KEY, ""))
+    except ValueError as error:
+        sys.exit(str(error))
+    server = serve(held, "0.0.0.0", int(os.environ.get("PORT", "10000")))
+    print(f"The page's host listens on port {server.server_address[1]} and holds nothing yet.", flush=True)
+    server.serve_forever()
