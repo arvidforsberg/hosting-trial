@@ -38,7 +38,7 @@ TRIES, TRIES_SECONDS = 5, 60
 # One file, and all of them together: what fits in the memory of a small machine.
 MAX_FILE, MAX_HELD = 32 * 1024 * 1024, 128 * 1024 * 1024
 PUBLISH = "/_publish"
-INDEX, STATE, BEAT, EVIDENCE = "index.html", "state.json", "beat.json", "evidence"
+INDEX, STATE, BEAT, LOG, EVIDENCE = "index.html", "state.json", "beat.json", "log.json", "evidence"
 TEXT = {".html": "text/html; charset=utf-8", ".json": "application/json; charset=utf-8"}
 IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 CLIP = {".mp4": "video/mp4"}
@@ -52,7 +52,7 @@ SHELL = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-{head}<title>Agent pipeline</title>
+<title>Agent pipeline</title>
 <style>
 :root {{ --bg: #f7f7f8; --panel: #ffffff; --line: #c9c9d1; --text: #1c1c21; --muted: #5a5a64; --accent: #4f5bd5; --on-accent: #ffffff; --bad: #b02f28; }}
 @media (prefers-color-scheme: dark) {{
@@ -69,7 +69,7 @@ p {{ margin: 0 0 12px; color: var(--muted); }}
 p.bad {{ color: var(--bad); }}
 label {{ display: block; margin-bottom: 6px; font-weight: 600; }}
 input, button {{ font: inherit; width: 100%; padding: 9px 10px; border-radius: 6px; }}
-input {{ border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-bottom: 14px; }}
+input {{ border: 1px solid var(--muted); background: var(--bg); color: var(--text); margin-bottom: 14px; }}
 button {{ border: 0; background: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }}
 :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
 </style>
@@ -84,22 +84,31 @@ button {{ border: 0; background: var(--accent); color: var(--on-accent); font-we
 """
 FORM = """{said}<form method="post" action="/sign-in">
 <label for="passphrase">Passphrase</label>
-<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus>
+<input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus{wrong}>
 <button>Sign in</button>
 </form>"""
-WRONG = '<p class="bad" role="alert">That passphrase isn\'t right.</p>\n'
-WAIT = '<p class="bad" role="alert">Too many wrong tries. Wait a minute, then try again.</p>\n'
-# Looked at again every few seconds, so the page shows up by itself.
-EMPTY = "<p>Nothing is published here yet. The page shows up by itself once the pipeline's machine is awake and publishing.</p>"
-AGAIN = '<meta http-equiv="refresh" content="5">\n'
+WRONG = '<p class="bad" id="said" role="alert">That passphrase isn\'t right.</p>\n'
+WAIT = '<p class="bad" id="said" role="alert">Too many wrong tries. Wait a minute, then try again.</p>\n'
+# It asks every few seconds whether the page has come, and only then loads again, so someone reading it isn't started over.
+EMPTY = """<p>Nothing is published here yet. The page shows up by itself once the pipeline's machine is awake and publishing.</p>
+<script>
+setInterval(async () => {
+  try { if ((await fetch("beat.json", { cache: "no-store" })).ok) location.reload(); } catch (error) {}
+}, 5000);
+</script>"""
+
+
+def form(said: str = "") -> str:
+    """The sign-in form, with what went wrong at the last try said before it and tied to the field."""
+    return FORM.format(said=said, wrong=' aria-invalid="true" aria-describedby="said"' if said else "")
 
 
 def place(path: str) -> str | None:
-    """The name a file of the page is held under, from its address: the app, its two files of
+    """The name a file of the page is held under, from its address: the app, its files of
     data, or a screenshot or clip under evidence/. None for anything else, so nothing but the
     page can be put here or asked for."""
     parts = [unquote(part) for part in path.strip("/").split("/")]
-    if parts in ([INDEX], [STATE], [BEAT]):
+    if parts in ([INDEX], [STATE], [BEAT], [LOG]):
         return parts[0]
     if len(parts) != 4 or parts[0] != EVIDENCE or any(not part or part.startswith(".") or "/" in part or "\\" in part for part in parts):
         return None
@@ -203,11 +212,11 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
                 return self.told(host.holds()) if self.from_the_pipeline() else None
             if not host.signed_in(self.headers.get("Cookie", "")):
                 # Only the front door shows the form. The page's own requests learn that the sign-in is over.
-                return self.page(200, FORM.format(said="")) if path == "/" else self.answer(401, b"", "text/plain")
+                return self.page(200, form()) if path == "/" else self.answer(401, b"", "text/plain")
             name = INDEX if path == "/" else place(path)
             held = host.get(name) if name else None
             if held is None:
-                return self.page(200, EMPTY, AGAIN) if path == "/" else self.answer(404, b"", "text/plain")
+                return self.page(200, EMPTY) if path == "/" else self.answer(404, b"", "text/plain")
             suffix = os.path.splitext(name)[1].lower()
             if suffix in CLIP:
                 return self.clip(held.body, CLIP[suffix])
@@ -225,11 +234,11 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
                 return self.answer(404, b"", "text/plain")
             length = int(self.headers.get("Content-Length") or 0)
             if not 0 < length <= 4096:
-                return self.page(400, FORM.format(said=""))
+                return self.page(400, form())
             typed = parse_qs(self.rfile.read(length).decode("utf-8", "replace")).get("passphrase", [""])[0]
             right = host.right(typed)
             if not right:
-                return self.page(429 if right is None else 401, FORM.format(said=WAIT if right is None else WRONG))
+                return self.page(429 if right is None else 401, form(WAIT if right is None else WRONG))
             # Secure wherever the page is reached over HTTPS, which the hosting service says in this header.
             secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             cookie = f"{COOKIE}={host.session(int(time.time()))}; Path=/; Max-Age={DAYS * 86400}; HttpOnly; SameSite=Lax{secure}"
@@ -275,8 +284,8 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
         def told(self, what: dict) -> None:
             self.answer(200, json.dumps(what).encode(), TEXT[".json"])
 
-        def page(self, status: int, body: str, head: str = "") -> None:
-            self.answer(status, SHELL.format(head=head, body=body).encode(), TEXT[".html"])
+        def page(self, status: int, body: str) -> None:
+            self.answer(status, SHELL.format(body=body).encode(), TEXT[".html"])
 
         def clip(self, body: bytes, kind: str) -> None:
             # A player asks for a clip in parts, and Safari plays none it can't get that way.
