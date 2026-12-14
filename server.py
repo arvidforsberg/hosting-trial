@@ -5,6 +5,10 @@ key, and whoever signs in with the passphrase gets those files. Everything is he
 memory, so after a restart it holds nothing until the pipeline has sent it all again, which
 the pipeline does by itself.
 
+It also takes one thing from the people who are signed in: the repo and the Jira space of a
+project someone asks the pipeline to add. It holds those two names until the pipeline's
+machine, which only ever calls out, has picked them up along with an answer to what it sends.
+
 Settings, from the environment:
   PORT               where to listen, which the hosting service gives
   PAGE_PASSPHRASE    what a person types to sign in, at least 12 characters
@@ -21,6 +25,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -38,6 +43,14 @@ TRIES, TRIES_SECONDS = 5, 60
 # One file, and all of them together: what fits in the memory of a small machine.
 MAX_FILE, MAX_HELD = 32 * 1024 * 1024, 128 * 1024 * 1024
 PUBLISH = "/_publish"
+# Where the page posts the repo and the space of a project a person asks for, and how long that may be.
+ASK, ASK_BYTES = "/_ask", 512
+# A repo as owner/name, and a Jira space's key. Nothing else is held or passed on.
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+SPACE_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}")
+ASK_ID = re.compile(r"[a-f0-9]{16}")
+# How many asks may wait for the pipeline at once, how many are taken in a while, and how long one is held.
+ASKS_HELD, ASKS_TAKEN, ASKS_SECONDS = 5, 10, 600
 INDEX, STATE, BEAT, LOG, EVIDENCE = "index.html", "state.json", "beat.json", "log.json", "evidence"
 TEXT = {".html": "text/html; charset=utf-8", ".json": "application/json; charset=utf-8"}
 IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
@@ -154,6 +167,9 @@ class Host:
         self.started = time.time_ns()
         self.files: dict[str, Held] = {}
         self.wrong: deque[float] = deque()
+        # The projects asked for that the pipeline hasn't picked up yet, by ID, and when each of the latest was asked.
+        self.asks: dict[str, dict] = {}
+        self.asked: deque[float] = deque()
         self.lock = threading.Lock()
 
     def put(self, name: str, body: bytes) -> bool:
@@ -176,6 +192,37 @@ class Host:
     def holds(self) -> dict:
         with self.lock:
             return {"started": self.started, "files": {name: held.sha for name, held in self.files.items()}}
+
+    def ask(self, repo: object, space: object) -> str | None:
+        """Holds an ask for the pipeline, and returns its ID. Raises ValueError for anything but
+        a repo and a space's key. None when too many wait, or too many came in a short while."""
+        if not isinstance(repo, str) or not isinstance(space, str) or not REPO_NAME.fullmatch(repo) or not SPACE_KEY.fullmatch(space):
+            raise ValueError("not a repo and a space's key")
+        with self.lock:
+            now = time.monotonic()
+            self._forget_old(now)
+            if len(self.asks) >= ASKS_HELD or len(self.asked) >= ASKS_TAKEN:
+                return None
+            ask_id = secrets.token_hex(8)
+            self.asks[ask_id] = {"id": ask_id, "repo": repo, "space": space, "held": now}
+            self.asked.append(now)
+            return ask_id
+
+    def waiting(self) -> list[dict]:
+        """The asks the pipeline hasn't said it got, oldest first."""
+        with self.lock:
+            self._forget_old(time.monotonic())
+            return [{"id": one["id"], "repo": one["repo"], "space": one["space"]} for one in self.asks.values()]
+
+    def arrived(self, ask_id: str) -> None:
+        with self.lock:
+            self.asks.pop(ask_id, None)
+
+    def _forget_old(self, now: float) -> None:
+        # An ask that the pipeline never picked up is a person's to make again, once its machine is back.
+        self.asks = {ask_id: one for ask_id, one in self.asks.items() if now - one["held"] < ASKS_SECONDS}
+        while self.asked and self.asked[0] < now - ASKS_SECONDS:
+            self.asked.popleft()
 
     def sent_by_the_pipeline(self, authorization: str) -> bool:
         return hmac.compare_digest(authorization.encode(), b"Bearer " + self.key)
@@ -230,6 +277,8 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
         do_HEAD = do_GET  # noqa: N815
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] == ASK:
+                return self.asked()
             if self.path != "/sign-in":
                 return self.answer(404, b"", "text/plain")
             length = int(self.headers.get("Content-Length") or 0)
@@ -244,6 +293,33 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
             cookie = f"{COOKIE}={host.session(int(time.time()))}; Path=/; Max-Age={DAYS * 86400}; HttpOnly; SameSite=Lax{secure}"
             self.answer(303, b"", "text/plain", more={"Location": "/", "Set-Cookie": cookie})
 
+        def asked(self) -> None:
+            """A project that someone on the page asks the pipeline to add. Only from the page
+            itself, by someone signed in: the sign-in isn't sent along by another site's request,
+            and the request's Origin says once more that it comes from here."""
+            length = self.headers.get("Content-Length") or ""
+            if not host.signed_in(self.headers.get("Cookie", "")):
+                return self.refuse(401)
+            # By the name the browser asked for, which a hosting service may hand on in a header of its own.
+            origin = self.headers.get("Origin", "").partition("://")[2]
+            if not origin or origin not in (self.headers.get("Host"), self.headers.get("X-Forwarded-Host")):
+                return self.refuse(403)
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json" or not length.isdigit() or not 0 < int(length) <= ASK_BYTES:
+                return self.refuse(400)
+            try:
+                sent = json.loads(self.rfile.read(int(length)))
+                ask_id = host.ask(sent.get("repo"), sent.get("space"))
+            except (ValueError, AttributeError):
+                return self.answer(400, b"", "text/plain")
+            if ask_id is None:
+                return self.answer(429, b"", "text/plain")
+            self.answer(202, json.dumps({"id": ask_id}).encode(), TEXT[".json"])
+
+        def refuse(self, status: int) -> None:
+            # What was sent is left unread, so the connection ends here.
+            self.close_connection = True
+            self.answer(status, b"", "text/plain")
+
         def do_PUT(self) -> None:  # noqa: N802
             name = self.published()
             if name is None:
@@ -255,9 +331,19 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
                 return self.answer(413, b"A file here can be 32 MB at most.\n", "text/plain")
             if not host.put(name, self.rfile.read(length)):
                 return self.answer(413, b"All the page's files together can be 128 MB at most.\n", "text/plain")
-            self.told({"started": host.started})
+            # What was asked for meanwhile goes back with the answer, so the pipeline never has to ask for it.
+            waiting = host.waiting()
+            self.told({"started": host.started, **({"asks": waiting} if waiting else {})})
 
         def do_DELETE(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.startswith(ASK + "/"):
+                # The pipeline says that an ask arrived, so it isn't handed over again.
+                if self.from_the_pipeline():
+                    if ASK_ID.fullmatch(path[len(ASK) + 1 :]):
+                        host.arrived(path[len(ASK) + 1 :])
+                    self.told({"started": host.started})
+                return
             name = self.published()
             if name is not None:
                 host.drop(name)
