@@ -43,11 +43,16 @@ TRIES, TRIES_SECONDS = 5, 60
 # One file, and all of them together: what fits in the memory of a small machine.
 MAX_FILE, MAX_HELD = 32 * 1024 * 1024, 128 * 1024 * 1024
 PUBLISH = "/_publish"
-# Where the page posts the repo and the space of a project a person asks for, and how long that may be.
+# Where the page posts what a person asks the pipeline for, and how long that may be.
 ASK, ASK_BYTES = "/_ask", 512
-# A repo as owner/name, and a Jira space's key. Nothing else is held or passed on.
+# A project to add: a repo as owner/name, and a Jira space's key. Nothing else of it is held or passed on.
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 SPACE_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}")
+# One setting of a project that runs: the project's name, which setting, and a value of a few plain characters.
+# The pipeline has the list of what can be set, and to what. Here only the shape is held to, so nothing typed gets through.
+PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+SETTING = re.compile(r"stages\.[a-z][a-z0-9-]{0,30}\.(model|effort)|project\.max_fix_rounds")
+SETTING_VALUE = re.compile(r"[a-z0-9]{0,16}")
 ASK_ID = re.compile(r"[a-f0-9]{16}")
 # How many asks may wait for the pipeline at once, how many are taken in a while, and how long one is held.
 ASKS_HELD, ASKS_TAKEN, ASKS_SECONDS = 5, 10, 600
@@ -193,18 +198,26 @@ class Host:
         with self.lock:
             return {"started": self.started, "files": {name: held.sha for name, held in self.files.items()}}
 
-    def ask(self, repo: object, space: object) -> str | None:
+    def ask(self, sent: object) -> str | None:
         """Holds an ask for the pipeline, and returns its ID. Raises ValueError for anything but
-        a repo and a space's key. None when too many wait, or too many came in a short while."""
-        if not isinstance(repo, str) or not isinstance(space, str) or not REPO_NAME.fullmatch(repo) or not SPACE_KEY.fullmatch(space):
-            raise ValueError("not a repo and a space's key")
+        a repo and a space's key, or a project's name with one setting and a value. None when
+        too many wait, or too many came in a short while."""
+        if not isinstance(sent, dict):
+            raise ValueError("not an ask")
+        text = lambda name, shape: isinstance(sent.get(name), str) and bool(shape.fullmatch(sent[name]))  # noqa: E731
+        if text("repo", REPO_NAME) and text("space", SPACE_KEY):
+            asked = {"repo": sent["repo"], "space": sent["space"]}
+        elif text("project", PROJECT_NAME) and text("set", SETTING) and text("to", SETTING_VALUE):
+            asked = {"project": sent["project"], "set": sent["set"], "to": sent["to"]}
+        else:
+            raise ValueError("neither a repo and a space's key, nor a project's setting and a value")
         with self.lock:
             now = time.monotonic()
             self._forget_old(now)
             if len(self.asks) >= ASKS_HELD or len(self.asked) >= ASKS_TAKEN:
                 return None
             ask_id = secrets.token_hex(8)
-            self.asks[ask_id] = {"id": ask_id, "repo": repo, "space": space, "held": now}
+            self.asks[ask_id] = {"id": ask_id, **asked, "held": now}
             self.asked.append(now)
             return ask_id
 
@@ -212,7 +225,7 @@ class Host:
         """The asks the pipeline hasn't said it got, oldest first."""
         with self.lock:
             self._forget_old(time.monotonic())
-            return [{"id": one["id"], "repo": one["repo"], "space": one["space"]} for one in self.asks.values()]
+            return [{name: value for name, value in one.items() if name != "held"} for one in self.asks.values()]
 
     def arrived(self, ask_id: str) -> None:
         with self.lock:
@@ -294,9 +307,10 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
             self.answer(303, b"", "text/plain", more={"Location": "/", "Set-Cookie": cookie})
 
         def asked(self) -> None:
-            """A project that someone on the page asks the pipeline to add. Only from the page
-            itself, by someone signed in: the sign-in isn't sent along by another site's request,
-            and the request's Origin says once more that it comes from here."""
+            """What someone on the page asks the pipeline for: a project to add, or one setting of
+            a project to change. Only from the page itself, by someone signed in: the sign-in isn't
+            sent along by another site's request, and the request's Origin says once more that it
+            comes from here."""
             length = self.headers.get("Content-Length") or ""
             if not host.signed_in(self.headers.get("Cookie", "")):
                 return self.refuse(401)
@@ -307,9 +321,8 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json" or not length.isdigit() or not 0 < int(length) <= ASK_BYTES:
                 return self.refuse(400)
             try:
-                sent = json.loads(self.rfile.read(int(length)))
-                ask_id = host.ask(sent.get("repo"), sent.get("space"))
-            except (ValueError, AttributeError):
+                ask_id = host.ask(json.loads(self.rfile.read(int(length))))
+            except ValueError:
                 return self.answer(400, b"", "text/plain")
             if ask_id is None:
                 return self.answer(429, b"", "text/plain")
