@@ -44,15 +44,17 @@ TRIES, TRIES_SECONDS = 5, 60
 MAX_FILE, MAX_HELD = 32 * 1024 * 1024, 128 * 1024 * 1024
 PUBLISH = "/_publish"
 # Where the page posts what a person asks the pipeline for, and how long that may be.
-ASK, ASK_BYTES = "/_ask", 512
+ASK, ASK_BYTES = "/_ask", 32 * 1024
 # A project to add: a repo as owner/name, and a Jira space's key. Nothing else of it is held or passed on.
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 SPACE_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}")
-# One setting of a project that runs: the project's name, which setting, and a value of a few plain characters.
-# The pipeline has the list of what can be set, and to what. Here only the shape is held to, so nothing typed gets through.
+# Settings of a project that runs: the project's name, and a few settings, each by a plain name with a text as
+# its value. Which settings there are, and what each can be, is the pipeline's to say, and it checks every one.
+# Here only the shape and the size are held to, so that a new setting needs no new host. With no settings at
+# all, it asks the pipeline to look at the project's open change now.
 PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-SETTING = re.compile(r"stages\.[a-z][a-z0-9-]{0,30}\.(model|effort)|project\.max_fix_rounds")
-SETTING_VALUE = re.compile(r"[a-z0-9]{0,16}")
+SETTING = re.compile(r"[a-z][a-z0-9_.-]{0,95}")
+SETTINGS_AT_ONCE = 12
 ASK_ID = re.compile(r"[a-f0-9]{16}")
 # How many asks may wait for the pipeline at once, how many are taken in a while, and how long one is held.
 ASKS_HELD, ASKS_TAKEN, ASKS_SECONDS = 5, 10, 600
@@ -200,17 +202,23 @@ class Host:
 
     def ask(self, sent: object) -> str | None:
         """Holds an ask for the pipeline, and returns its ID. Raises ValueError for anything but
-        a repo and a space's key, or a project's name with one setting and a value. None when
-        too many wait, or too many came in a short while."""
+        a repo and a space's key, or a project's name with a few settings and their values.
+        None when too many wait, or too many came in a short while."""
         if not isinstance(sent, dict):
             raise ValueError("not an ask")
         text = lambda name, shape: isinstance(sent.get(name), str) and bool(shape.fullmatch(sent[name]))  # noqa: E731
+        changes = sent.get("set")
         if text("repo", REPO_NAME) and text("space", SPACE_KEY):
             asked = {"repo": sent["repo"], "space": sent["space"]}
-        elif text("project", PROJECT_NAME) and text("set", SETTING) and text("to", SETTING_VALUE):
-            asked = {"project": sent["project"], "set": sent["set"], "to": sent["to"]}
+        elif (
+            text("project", PROJECT_NAME)
+            and isinstance(changes, dict)
+            and len(changes) <= SETTINGS_AT_ONCE
+            and all(isinstance(name, str) and SETTING.fullmatch(name) and isinstance(value, str) for name, value in changes.items())
+        ):
+            asked = {"project": sent["project"], "set": dict(changes)}
         else:
-            raise ValueError("neither a repo and a space's key, nor a project's setting and a value")
+            raise ValueError("neither a repo and a space's key, nor a project's settings with their values")
         with self.lock:
             now = time.monotonic()
             self._forget_old(now)
@@ -307,8 +315,8 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
             self.answer(303, b"", "text/plain", more={"Location": "/", "Set-Cookie": cookie})
 
         def asked(self) -> None:
-            """What someone on the page asks the pipeline for: a project to add, or one setting of
-            a project to change. Only from the page itself, by someone signed in: the sign-in isn't
+            """What someone on the page asks the pipeline for: a project to add, or settings of a
+            project to change. Only from the page itself, by someone signed in: the sign-in isn't
             sent along by another site's request, and the request's Origin says once more that it
             comes from here."""
             length = self.headers.get("Content-Length") or ""
@@ -322,7 +330,7 @@ def handler(host: Host) -> type[BaseHTTPRequestHandler]:
                 return self.refuse(400)
             try:
                 ask_id = host.ask(json.loads(self.rfile.read(int(length))))
-            except ValueError:
+            except (ValueError, RecursionError):
                 return self.answer(400, b"", "text/plain")
             if ask_id is None:
                 return self.answer(429, b"", "text/plain")
